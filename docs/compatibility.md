@@ -1,4 +1,4 @@
-# Compatibility (v0.2.3, audited through Core 2026.11.1)
+# Compatibility (v0.3.0, audited through Core 2026.11.1)
 
 ## Policy
 

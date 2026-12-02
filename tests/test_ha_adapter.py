@@ -615,7 +615,7 @@ async def test_consumed_ticket_missing_authorize_path_remains_invalid_auth(ha):
 async def test_invalid_client_rejected_before_oidc_and_no_new_user(ha):
     oidc = SimpleNamespace(begin=AsyncMock())
     ha.indieauth.verify_redirect_uri.return_value = False
-    handle = AdapterHandle(ha.hass, SimpleNamespace(origin=ORIGIN))
+    handle = AdapterHandle(ha.hass, SimpleNamespace(origin=ORIGIN, header_identity=None))
     response = await ha.views.StartView(handle, oidc, SessionManager()).get(
         make_mocked_request("GET", "/auth/tsidp/start?" + QUERY)
     )
@@ -681,7 +681,7 @@ async def test_partial_registration_failure_restores_native_auth(ha):
 async def test_attacker_indieauth_client_rejected_before_oidc_begin(ha):
     """IndieAuth-valid third-party clients must not get silent owner consent."""
     oidc = SimpleNamespace(begin=AsyncMock())
-    handle = AdapterHandle(ha.hass, SimpleNamespace(origin=ORIGIN))
+    handle = AdapterHandle(ha.hass, SimpleNamespace(origin=ORIGIN, header_identity=None))
     response = await ha.views.StartView(handle, oidc, SessionManager()).get(
         make_mocked_request(
             "GET",

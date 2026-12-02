@@ -47,7 +47,12 @@ from custom_components.tsidp.ha_adapter import (
     TICKET_COOKIE,
     async_install,
 )
-from custom_components.tsidp.headers import LOGIN_HEADER, SERVE_ISSUER, HeaderIdentity
+from custom_components.tsidp.headers import (
+    LOGIN_HEADER,
+    SECRET_HEADER,
+    SERVE_ISSUER,
+    HeaderIdentity,
+)
 from custom_components.tsidp.oidc import Authorization, Identity
 from custom_components.tsidp.session import SessionManager, new_browser_secret
 
@@ -55,6 +60,8 @@ HAS_NATIVE_PKCE = hasattr(ha_auth, "AuthCodeEntry")
 
 ORIGIN = "https://ha.example.test"
 ISSUER = "https://idp.example.test"
+FORWARDED = "https://home.example.test"
+FORWARDER_SECRET = "forwarder-test-secret-0123456789abcdef"
 NATIVE_BOOTSTRAP = (
     '<script crossorigin="use-credentials">import("/frontend_latest/authorize.js");</script>'
 )
@@ -113,7 +120,7 @@ async def runtime(tmp_path, request):
     sessions = SessionManager()
     identity = Identity(issuer=ISSUER, subject="stable-owner-sub", name="Ignored", email=None)
     header_policy = None
-    if mode and mode.startswith("headers"):
+    if mode and (mode.startswith("headers") or mode == "forwarder"):
         identity = Identity(
             issuer=SERVE_ISSUER, subject="owner@example.test", name=None, email=None
         )
@@ -128,7 +135,30 @@ async def runtime(tmp_path, request):
         begin=AsyncMock(return_value=authorization),
         complete=AsyncMock(return_value=identity),
     )
-    if mode in {"headers_setup", "headers_setup_frozen"}:
+    if mode == "forwarder":
+        # The test client connects from 127.0.0.1, which here is the forwarder.
+        # The Serve transport is ::1, so 127.0.0.1 has no trust of its own.
+        config = CONFIG_SCHEMA(
+            {
+                "tsidp": {
+                    "auth_mode": "headers",
+                    "base_url": ORIGIN,
+                    "trusted_proxies": ["::1"],
+                    "forwarders": [
+                        {
+                            "address": "127.0.0.1",
+                            "base_url": FORWARDED,
+                            "secret": FORWARDER_SECRET,
+                        }
+                    ],
+                    "users": {identity.subject: owner.id},
+                }
+            }
+        )
+        assert await async_setup(hass, config)
+        handle = hass.data["tsidp"]
+        sessions = handle.provider.sessions
+    elif mode in {"headers_setup", "headers_setup_frozen"}:
         config = CONFIG_SCHEMA(
             {
                 "tsidp": {
@@ -779,6 +809,233 @@ async def test_header_identity_rechecked_on_native_post_even_with_valid_ticket(r
     assert result["type"] == "abort" and result["reason"] == "invalid_auth", result
     assert not runtime.owner.refresh_tokens
     assert not await runtime.provider.async_credentials()
+
+
+FORWARDED_CLIENT = (FORWARDED + "/", FORWARDED + "/?auth_callback=1")
+THROUGH_FORWARDER = {SECRET_HEADER: FORWARDER_SECRET}
+
+
+def forwarded_query(client=FORWARDED_CLIENT):
+    return urlencode({"client_id": client[0], "redirect_uri": client[1], "state": "a+b/="})
+
+
+@pytest.mark.parametrize("runtime", ["forwarder"], indirect=True)
+@pytest.mark.parametrize("mfa", [False, True])
+async def test_forwarder_entire_handoff_on_its_own_origin_keeps_native_mfa(runtime, mfa):
+    if mfa:
+        runtime.hass.auth._mfa_modules["test"] = TestMFA(runtime.hass, {"type": "test"})
+    client_id, redirect_uri = FORWARDED_CLIENT
+    query = forwarded_query()
+    response = await runtime.client.get(
+        URL("/auth/tsidp/start?" + query, encoded=True),
+        headers={**THROUGH_FORWARDER, LOGIN_HEADER: runtime.identity.subject},
+        allow_redirects=False,
+    )
+    assert response.status == 302
+    assert response.headers["Location"] == "/auth/authorize?" + query + "&tsidp_resume=1"
+    browser = response.cookies[BROWSER_COOKIE].value
+    ticket = response.cookies[TICKET_COOKIE].value
+    headers = {
+        **THROUGH_FORWARDER,
+        "Origin": FORWARDED,
+        LOGIN_HEADER: runtime.identity.subject,
+        "Cookie": f"{BROWSER_COOKIE}={browser}; {TICKET_COOKIE}={ticket}",
+    }
+    body = {"client_id": client_id, "redirect_uri": redirect_uri, "handler": ["tsidp", None]}
+    response = await runtime.client.post("/auth/login_flow", headers=headers, json=body)
+    result = await response.json()
+    if mfa:
+        assert result["type"] == "form" and result["step_id"] == "mfa", result
+        assert not runtime.owner.refresh_tokens
+        response = await runtime.client.post(
+            "/auth/login_flow/" + result["flow_id"],
+            headers={"Origin": FORWARDED},
+            json={"client_id": client_id, "code": "test-only-code"},
+        )
+        result = await response.json()
+    assert result["type"] == "create_entry", result
+    response = await runtime.client.post(
+        "/auth/token",
+        data={"grant_type": "authorization_code", "client_id": client_id, "code": result["result"]},
+    )
+    tokens = await response.json()
+    assert response.status == 200, tokens
+    assert tokens["ha_auth_provider"] == "tsidp"
+    assert len(runtime.owner.refresh_tokens) == 1
+    assert len(await runtime.hass.auth.async_get_users()) == 1
+    (credential,) = await runtime.provider.async_credentials()
+    assert credential.data == {"issuer": SERVE_ISSUER, "subject": runtime.identity.subject}
+    response = await runtime.client.post("/auth/login_flow", headers=headers, json=body)
+    assert (await response.json())["reason"] == "restart_sso"
+
+
+@pytest.mark.parametrize("runtime", ["forwarder"], indirect=True)
+@pytest.mark.parametrize(
+    "headers",
+    [
+        # The forwarder's address, but the forwarder did not vouch for the request.
+        {LOGIN_HEADER: "owner@example.test"},
+        {LOGIN_HEADER: "owner@example.test", SECRET_HEADER: "wrong-" + FORWARDER_SECRET},
+        {LOGIN_HEADER: "owner@example.test", SECRET_HEADER: ""},
+        [
+            (LOGIN_HEADER, "owner@example.test"),
+            (SECRET_HEADER, FORWARDER_SECRET),
+            (SECRET_HEADER, FORWARDER_SECRET),
+        ],
+    ],
+)
+async def test_forwarder_address_without_its_secret_gets_no_ticket(runtime, headers):
+    """Without the secret the request is not on the forwarder's origin at all."""
+    response = await runtime.client.get(
+        URL("/auth/tsidp/start?" + forwarded_query(), encoded=True),
+        headers=headers,
+        allow_redirects=False,
+    )
+    assert response.status == 403
+    assert TICKET_COOKIE not in response.cookies
+    # The same request for base_url's own frontend is offered the password page.
+    query = forwarded_query((ORIGIN + "/", ORIGIN + "/?auth_callback=1"))
+    response = await runtime.client.get(
+        URL("/auth/tsidp/start?" + query, encoded=True), headers=headers, allow_redirects=False
+    )
+    assert response.status == 302
+    assert response.headers["Location"] == "/auth/authorize?" + query + "&tsidp_local=1"
+    assert not runtime.sessions._tickets
+    assert not await runtime.provider.async_credentials()
+    assert not runtime.owner.refresh_tokens
+
+
+@pytest.mark.parametrize("runtime", ["forwarder"], indirect=True)
+@pytest.mark.parametrize(
+    "login",
+    [
+        None,  # A tagged device: the forwarder sets no login.
+        "unmapped@example.test",
+        "OWNER@example.test",
+        "duplicate",
+    ],
+)
+async def test_forwarder_tagged_unmapped_or_duplicated_returns_password(runtime, login):
+    headers = [(SECRET_HEADER, FORWARDER_SECRET)]
+    if login == "duplicate":
+        headers += [(LOGIN_HEADER, "owner@example.test")] * 2
+    elif login is not None:
+        headers.append((LOGIN_HEADER, login))
+    query = forwarded_query()
+    response = await runtime.client.get(
+        URL("/auth/tsidp/start?" + query, encoded=True), headers=headers, allow_redirects=False
+    )
+    assert response.status == 302
+    assert response.headers["Location"] == "/auth/authorize?" + query + "&tsidp_local=1"
+    assert response.cookies[TICKET_COOKIE]["max-age"] == "0"
+    assert not runtime.sessions._tickets
+    assert not await runtime.provider.async_credentials()
+    response = await runtime.client.post(
+        "/auth/login_flow",
+        headers={"Origin": FORWARDED, **THROUGH_FORWARDER},
+        json={
+            "client_id": FORWARDED_CLIENT[0],
+            "redirect_uri": FORWARDED_CLIENT[1],
+            "handler": ["homeassistant", None],
+        },
+    )
+    assert (await response.json())["type"] == "form"  # Native password form.
+
+
+def forwarded_login_request(runtime):
+    headers, body = login_request(runtime, *FORWARDED_CLIENT)
+    return {**headers, **THROUGH_FORWARDER, "Origin": FORWARDED}, body
+
+
+@pytest.mark.parametrize("runtime", ["forwarder"], indirect=True)
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "no_secret",
+        "wrong_secret",
+        "base_origin",
+        "missing_login",
+        "changed_login",
+        "duplicate_login",
+        "other_browser",
+        "no_browser",
+    ],
+)
+async def test_forwarder_post_rechecks_secret_origin_identity_and_browser(runtime, kind):
+    headers, body = forwarded_login_request(runtime)
+    if kind == "no_secret":
+        del headers[SECRET_HEADER]
+    elif kind == "wrong_secret":
+        headers[SECRET_HEADER] = FORWARDER_SECRET[::-1]
+    elif kind == "base_origin":
+        headers["Origin"] = ORIGIN
+    elif kind == "missing_login":
+        del headers[LOGIN_HEADER]
+    elif kind == "changed_login":
+        headers[LOGIN_HEADER] = "attacker@example.test"
+    elif kind == "duplicate_login":
+        headers = [*headers.items(), (LOGIN_HEADER, runtime.identity.subject)]
+    else:
+        ticket = headers["Cookie"].partition(f"{TICKET_COOKIE}=")[2]
+        other = f"{BROWSER_COOKIE}={new_browser_secret()}; " if kind == "other_browser" else ""
+        headers["Cookie"] = f"{other}{TICKET_COOKIE}={ticket}"
+    response = await runtime.client.post("/auth/login_flow", headers=headers, json=body)
+    result = await response.json()
+    assert result["type"] == "abort", result
+    binding = kind in {"other_browser", "no_browser"}
+    assert result["reason"] == ("restart_sso" if binding else "invalid_auth"), result
+    assert not runtime.owner.refresh_tokens
+    assert not await runtime.provider.async_credentials()
+
+
+@pytest.mark.parametrize("runtime", ["forwarder"], indirect=True)
+@pytest.mark.parametrize(
+    "client",
+    [
+        (ORIGIN + "/", ORIGIN + "/?auth_callback=1"),
+        ("https://attacker.test/", "https://attacker.test/callback"),
+    ],
+)
+async def test_forwarder_signs_in_only_its_own_frontend_or_official_apps(runtime, client):
+    response = await runtime.client.get(
+        URL("/auth/tsidp/start?" + forwarded_query(client), encoded=True),
+        headers={**THROUGH_FORWARDER, LOGIN_HEADER: runtime.identity.subject},
+        allow_redirects=False,
+    )
+    assert response.status == 403
+    assert not runtime.sessions._tickets
+    headers, body = forwarded_login_request(runtime)
+    response = await runtime.client.post(
+        "/auth/login_flow",
+        headers=headers,
+        json={**body, "client_id": client[0], "redirect_uri": client[1]},
+    )
+    result = await response.json()
+    assert result["type"] == "abort" and result["reason"] == "invalid_auth", result
+    assert not await runtime.provider.async_credentials()
+
+
+@pytest.mark.parametrize("runtime", ["forwarder"], indirect=True)
+async def test_forwarder_ticket_for_base_url_frontend_cannot_finish(runtime):
+    """A ticket minted for base_url's frontend is useless on the forwarder's origin."""
+    headers, body = login_request(runtime, ORIGIN + "/", ORIGIN + "/?auth_callback=1")
+    headers = {**headers, **THROUGH_FORWARDER, "Origin": FORWARDED}
+    response = await runtime.client.post("/auth/login_flow", headers=headers, json=body)
+    result = await response.json()
+    assert result["type"] == "abort" and result["reason"] == "invalid_auth", result
+    assert not await runtime.provider.async_credentials()
+
+
+@pytest.mark.parametrize("runtime", ["forwarder"], indirect=True)
+@pytest.mark.parametrize(
+    "client_id", ["https://home-assistant.io/android", "https://home-assistant.io/iOS"]
+)
+async def test_forwarder_official_apps_sign_in(runtime, client_id):
+    headers, body = login_request(runtime, client_id, "homeassistant://auth-callback")
+    headers = {**headers, **THROUGH_FORWARDER, "Origin": FORWARDED}
+    response = await runtime.client.post("/auth/login_flow", headers=headers, json=body)
+    result = await response.json()
+    assert result["type"] == "create_entry", result
 
 
 @pytest.mark.parametrize("runtime", ["headers"], indirect=True)

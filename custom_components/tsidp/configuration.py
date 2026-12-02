@@ -8,7 +8,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-from .headers import SERVE_ISSUER, proxy_address, valid_login
+from .headers import SERVE_ISSUER, Forwarder, proxy_address, valid_login
 
 DOMAIN = "tsidp"
 DEFAULT_CLIENT_ID = "home-assistant-tsidp"
@@ -66,6 +66,7 @@ class Settings:
     client_secret: str | None = field(default=None, repr=False)
     auth_mode: str = "oidc"
     trusted_proxies: tuple[str, ...] = ()
+    forwarders: tuple[Forwarder, ...] = field(default=(), repr=False)
 
     @property
     def callback_url(self) -> str:
@@ -88,6 +89,7 @@ class Settings:
             "users",
             "auth_mode",
             "trusted_proxies",
+            "forwarders",
         }
         if extra:
             raise ValueError("Unknown tsidp configuration option")
@@ -103,8 +105,8 @@ class Settings:
             proxies = tuple(str(proxy_address(value)) for value in proxies)
             issuer = SERVE_ISSUER
         else:
-            if "trusted_proxies" in data:
-                raise ValueError("trusted_proxies is only valid in headers mode")
+            if "trusted_proxies" in data or "forwarders" in data:
+                raise ValueError("trusted_proxies and forwarders are only valid in headers mode")
             issuer = https_origin(data.get("issuer"), "issuer")
         base_url = canonical_origin(https_origin(data.get("base_url"), "base_url"))
         client_id = data.get("client_id", DEFAULT_CLIENT_ID)
@@ -134,7 +136,47 @@ class Settings:
                 raise ValueError("users must map quoted subjects to 32-character HA user IDs")
         if len(set(users.values())) != len(users):
             raise ValueError("Only one Tailscale identity may be bound to each HA user")
-        return cls(issuer, base_url, client_id, dict(users), client_secret, mode, tuple(proxies))
+        forwarders = _forwarders(data.get("forwarders", []), base_url, tuple(proxies))
+        return cls(
+            issuer,
+            base_url,
+            client_id,
+            dict(users),
+            client_secret,
+            mode,
+            tuple(proxies),
+            forwarders,
+        )
+
+
+def _forwarders(value: Any, base_url: str, proxies: tuple[str, ...]) -> tuple[Forwarder, ...]:
+    """Off unless listed. Each entry is one address, one origin and one secret."""
+    if not isinstance(value, list) or len(value) > 4:
+        raise ValueError("forwarders must be a list of at most 4 entries")
+    result = []
+    for item in value:
+        if not isinstance(item, Mapping) or set(item) != {"address", "base_url", "secret"}:
+            raise ValueError("Each forwarder needs exactly address, base_url and secret")
+        address = str(proxy_address(item["address"]))
+        origin = canonical_origin(https_origin(item["base_url"], "forwarder base_url"))
+        secret = item["secret"]
+        if (
+            not isinstance(secret, str)
+            or not 32 <= len(secret) <= 256
+            or any(ord(c) < 33 or ord(c) > 126 for c in secret)
+        ):
+            raise ValueError("A forwarder secret must be 32 to 256 printable ASCII characters")
+        result.append(Forwarder(address, origin, secret))
+    addresses = [item.address for item in result]
+    origins = [item.origin for item in result]
+    if (
+        len(set(addresses)) != len(addresses)
+        or len(set(origins)) != len(origins)
+        or set(addresses) & set(proxies)
+        or base_url in origins
+    ):
+        raise ValueError("Each forwarder needs its own address and its own base_url")
+    return tuple(result)
 
 
 def validate_mapping(data: Mapping[str, Any]) -> dict[str, Any]:

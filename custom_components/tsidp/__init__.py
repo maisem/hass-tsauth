@@ -56,7 +56,7 @@ async def async_setup(hass: HomeAssistant, config: ConfigType) -> bool:
         if settings.auth_mode == "headers":
             from .headers import HeaderIdentity  # noqa: PLC0415
 
-            header_identity = HeaderIdentity(settings.trusted_proxies)
+            header_identity = HeaderIdentity(settings.trusted_proxies, settings.forwarders)
         else:
             oidc = protocol.OIDCClient(
                 protocol.OIDCConfig(

@@ -14,6 +14,7 @@ from homeassistant.helpers.http import current_request
 
 from .clients import is_trusted_client
 from .ha_adapter import BROWSER_COOKIE, PROVIDER_TYPE, TICKET_COOKIE
+from .headers import served_origin
 from .session import SessionError, validate_authorize_path
 
 # Core 2026.11 moved the MFA challenge out of finish-flow into MfaLoginFlow,
@@ -92,7 +93,7 @@ class TsidpLoginFlow(MFA_FLOW or LoginFlow):
             request is None
             or request.method != "POST"
             or request.path != "/auth/login_flow"
-            or request.headers.get("Origin") != self._auth_provider.origin
+            or request.headers.get("Origin") != served_origin(self._auth_provider, request)
         ):
             return self.async_abort(reason="invalid_auth")
         try:
@@ -115,7 +116,7 @@ class TsidpLoginFlow(MFA_FLOW or LoginFlow):
                 or submitted.get("redirect_uri") != expected["redirect_uri"][0]
                 or self.context.get("redirect_uri") != expected["redirect_uri"][0]
                 or not is_trusted_client(
-                    self._auth_provider.origin,
+                    served_origin(self._auth_provider, request),
                     submitted.get("client_id"),
                     submitted.get("redirect_uri"),
                 )

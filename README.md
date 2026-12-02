@@ -2,7 +2,7 @@
 
 **Log into Home Assistant with Tailscale. No OIDC server needed.**
 
-Audited on **HA 2026.9.3, 2026.10.1 and 2026.10.2**. Other versions use
+Audited on **HA 2026.9.3, 2026.10.1, 2026.10.2 and 2026.11.1**. Other versions use
 the same runtime safety checks, not a calendar block. Requires [HACS](https://www.hacs.xyz/docs/use/), and
 [Tailscale Serve](https://tailscale.com/kb/1312/serve) proxying your HTTPS tailnet
 address to HA. Keep your existing HA password login enabled.
@@ -43,6 +43,44 @@ untrusted identity headers behind the same trusted IP.
 Restart **Home Assistant**. Open your HA HTTPS address from a **personal,
 untagged** Tailscale-connected phone/computer. Your existing **HA MFA still applies**.
 The HA frontend and official iOS/Android apps are supported.
+
+## Optional: a second address behind your own reverse proxy
+
+**Skip this unless** you also open HA on a second HTTPS address (say
+`https://home.example.com`) through a reverse proxy on another tailnet machine.
+It is **off by default**. Without it, that address only offers the password page.
+
+Do these in order:
+
+- [ ] **1. Proxy looks up who is connecting.** It asks its own Tailscale
+      (`tailscale whois`, LocalAPI or `tsnet`) about the TCP peer.
+- [ ] **2. Proxy deletes** any `Tailscale-User-Login` and `Tsidp-Forwarder-Secret`
+      header the client sent. Every request, before anything else.
+- [ ] **3. Proxy sets** `Tailscale-User-Login` to the login it looked up.
+      Tagged device or no answer: set nothing.
+- [ ] **4. Make a secret:** `openssl rand -hex 32`. Proxy sends it to HA as
+      `Tsidp-Forwarder-Secret` on every request. Keep it out of git.
+- [ ] **5. Proxy reaches HA over Tailscale**, so HA sees the proxy's own tailnet
+      IP as the TCP source. Do not use a shared or NATed LAN address.
+- [ ] **6. Put the secret in** `/config/secrets.yaml`:
+      `tsidp_forwarder_secret: PASTE_IT_HERE`
+- [ ] **7. Add to the `tsidp:` block**, then restart HA:
+
+```yaml
+  forwarders:
+    - address: "PROXY_TAILNET_IP"          # exact IP, as HA sees it
+      base_url: https://home.example.com   # the second address
+      secret: !secret tsidp_forwarder_secret
+```
+
+- [ ] **8. Check.** Personal device on the second address: signed in. Tagged
+      device: password page. `curl -H 'Tailscale-User-Login: you@example.com'`
+      straight at HA: password page.
+
+Both the IP **and** the secret must match, or the login header is ignored.
+`base_url`, `trusted_proxies` and your first address keep working unchanged.
+Up to 4 forwarders; each needs its own IP and address. Whoever controls the
+proxy or reads the secret can sign in as any mapped user: treat both like a password.
 
 ## Troubleshooting
 

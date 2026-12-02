@@ -25,6 +25,7 @@ from .ha_adapter import (
     private_response,
     redirect,
 )
+from .headers import served_origin
 from .oidc import OIDCError
 from .session import SessionError, new_browser_secret, validate_authorize_path
 
@@ -112,7 +113,8 @@ class StartView(HomeAssistantView):
             return_path = validate_authorize_path(
                 AUTHORIZE_PATH + "?" + request.raw_path.partition("?")[2]
             )
-            if not is_trusted_client(self.handle.provider.origin, client_id, redirect_uri):
+            origin = served_origin(self.handle.provider, request)
+            if not is_trusted_client(origin, client_id, redirect_uri):
                 return _failure(403, return_path)
             served = _served_from(request)
             if not indieauth.verify_client_id(client_id, **served):
